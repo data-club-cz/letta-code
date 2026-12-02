@@ -70,7 +70,12 @@ export function classifyWorkerFailure(
 }
 
 function isAbortMessage(message: string): boolean {
-  return /\babort(ed)?\b|interrupted by user|cancelled/i.test(message);
+  return (
+    /\babort(ed)?\b|interrupted by user|cancelled/i.test(message) ||
+    /^(?:stopped by parent|claude code process replaced by a new turn|codex turn interrupted)$/i.test(
+      message,
+    )
+  );
 }
 
 export function reportExternalWorkerTurnFailure(options: {
@@ -110,6 +115,29 @@ function workerKind(): "agent" | "subagent" {
   return process.env.LETTA_PARENT_AGENT_ID ? "subagent" : "agent";
 }
 
+export function reportFilesystemDiskFull(
+  error: unknown,
+  scope: { agentId: string | null; conversationId: string },
+  operation: string,
+  cwd?: string,
+): void {
+  if (
+    typeof error !== "object" ||
+    error === null ||
+    !("code" in error) ||
+    error.code !== "ENOSPC"
+  ) {
+    return;
+  }
+  reportDiskFullIfDetected({
+    toolName: operation,
+    errorCode: error.code,
+    agentId: scope.agentId,
+    conversationId: scope.conversationId,
+    cwd,
+  });
+}
+
 export function reportDiskFullIfDetected(options: {
   toolName: string;
   errorCode?: string;
@@ -135,6 +163,7 @@ export function reportDiskFullIfDetected(options: {
       SANDBOX_DISK_FULL,
       "Sandbox disk full",
       JSON.stringify({
+        reason: "disk_full",
         tool_name: /^[a-zA-Z0-9_.-]{1,64}$/.test(options.toolName)
           ? options.toolName
           : undefined,

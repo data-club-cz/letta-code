@@ -13,14 +13,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { APIError } from "@letta-ai/letta-client/error";
 import WebSocket from "ws";
-import * as repositorySync from "@/agent/attached-repository-git-sync";
 import type { ResumeData } from "@/agent/check-approval";
+import * as memoryPostTurnSync from "@/agent/memory-post-turn-sync";
 import { STALE_APPROVAL_RECOVERY_DENIAL_REASON } from "@/agent/turn-recovery-policy";
 import { getChannelRegistry } from "@/channels/registry";
-import {
-  getReflectionTranscriptPaths,
-  getReflectionTranscriptState,
-} from "@/cli/helpers/reflection-transcript";
+import { getReflectionTranscriptState } from "@/cli/helpers/reflection-transcript";
+import { getReflectionTranscriptPaths } from "@/cli/helpers/reflection-transcript-paths";
 import { permissionMode } from "@/permissions/mode";
 import type {
   MessageQueueItem,
@@ -409,9 +407,9 @@ describe("listen-client multi-worker concurrency", () => {
   let repositorySyncSpy: ReturnType<typeof spyOn>;
   beforeEach(async () => {
     repositorySyncSpy = spyOn(
-      repositorySync,
-      "syncPendingAttachedRepositoryCommitsAfterTurn",
-    ).mockResolvedValue({ results: [] });
+      memoryPostTurnSync,
+      "syncAttachedRepositoriesAfterTurn",
+    ).mockResolvedValue([]);
     testTranscriptRoot = await mkdtemp(
       join(tmpdir(), "letta-listen-transcript-"),
     );
