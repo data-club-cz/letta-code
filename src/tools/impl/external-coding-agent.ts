@@ -4,6 +4,7 @@ import { ACTING_USER_ID_ENV } from "@/agent/acting-user";
 import { getConversationId } from "@/agent/context";
 import { buildParentMemoryNote } from "@/agent/parent-memory-note";
 import type { SubagentConfig, SubagentResult } from "@/agent/subagents";
+import type { SubagentLifecycle } from "@/agent/subagents/lifecycle";
 import { getCurrentSubagentDepth } from "@/agent/subagents/subagent-depth";
 import {
   spawnManagedWorkloadProcess,
@@ -36,7 +37,11 @@ import { runAntigravityTurn } from "./antigravity-session";
 import { runClaudeTurn } from "./claude-stream-session";
 import { CODEX_NOT_SIGNED_IN_ERROR, runCodexTurn } from "./codex-app-server";
 import { runCursorTurn } from "./cursor-session";
-import type { ExternalWorkerListeners } from "./external-tool-call";
+import { resolveExternalCodingAgentSkillRoots } from "./external-skill-workspaces";
+import {
+  type ExternalWorkerListeners,
+  modelOutputListeners,
+} from "./external-tool-call";
 import {
   captureNativeSession,
   type NativeSessionCaptureReservation,
@@ -82,6 +87,7 @@ export interface ExternalCodingAgentRunOptions extends ExternalWorkerListeners {
   mcpReminder?: string;
   signal?: AbortSignal;
   onStarted?: (agentId: string) => void;
+  lifecycle?: SubagentLifecycle;
 }
 
 export interface ExternalCodingAgentCommand {
@@ -683,12 +689,19 @@ export async function runExternalCodingAgent(
       durationMs: Date.now() - startedAt,
     };
   }
+  const skillRoots = resolveExternalCodingAgentSkillRoots(
+    cwd,
+    options.parentAgentId,
+    options.cloudSkillRepositories,
+    deps.env ?? process.env,
+  );
   if (options.type === "opencode") {
     return runOpenCodeTurn(
       {
         ...options,
         cwd,
         sessionName: options.description,
+        skillRoots,
         onStarted: (sessionId) =>
           options.onStarted?.(
             formatExternalCodingAgentId("opencode", sessionId),
@@ -729,16 +742,15 @@ export async function runExternalCodingAgent(
             prompt: options.prompt,
             parentAgentId: options.parentAgentId,
             cwd,
-            cloudSkillRepositories: options.cloudSkillRepositories,
+            skillRoots,
             model: options.model,
             mcpReminder: options.mcpReminder,
             signal: options.signal,
             resumeThreadId: options.resumeSessionId,
             threadName: options.description,
-            onToolCall: options.onToolCall,
-            onText: options.onText,
-            onToolResult: options.onToolResult,
-            onReasoning: options.onReasoning,
+            ...modelOutputListeners(options, () =>
+              options.lifecycle?.handle({ type: "model_output" }),
+            ),
             beforeStart: async (threadId) => {
               if (scope && !captureReservation) {
                 if (!options.resumeSessionId) {
@@ -790,7 +802,7 @@ export async function runExternalCodingAgent(
             prompt: options.prompt,
             parentAgentId: options.parentAgentId,
             cwd,
-            cloudSkillRepositories: options.cloudSkillRepositories,
+            skillRoots,
             model: options.model,
             mcpReminder: options.mcpReminder,
             signal: options.signal,
@@ -801,6 +813,8 @@ export async function runExternalCodingAgent(
             onText: options.onText,
             onToolResult: options.onToolResult,
             onReasoning: options.onReasoning,
+            lifecycle: options.lifecycle,
+            scrubText: (text) => scrubSecretsFromString(text, secretEnv),
           },
           { env },
         ),
