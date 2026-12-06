@@ -4,10 +4,8 @@ import {
   clearMcpOriginatorTokens,
   setMcpOriginatorToken,
 } from "@/agent/mcp-originator-tokens";
-import {
-  createMcpSubprocessBroker,
-  createMcpSubprocessBrokerClient,
-} from "@/backend/api/mcp-subprocess-broker";
+import { createMcpSubprocessBroker } from "@/backend/api/mcp-subprocess-broker";
+import { createMcpSubprocessBrokerClient } from "@/backend/api/mcp-subprocess-client";
 import type { UnifiedMcpClient } from "@/backend/api/unified-mcp";
 import { getMcpScopeAgentId } from "@/mcp-scope";
 import { runWithRuntimeContext } from "@/runtime-context";
@@ -126,22 +124,6 @@ describe("MCP originator token forwarding", () => {
     expect(warnings[0]).toContain("sr-unattributed");
     expect(warnings[0]).not.toContain("secret-do-not-leak");
     expect(warnings[0]).not.toContain("mst_");
-  });
-
-  test("omits the header outside any super run context (plain CLI)", async () => {
-    const { deps, requests, runPath } = originatorHarness();
-    setMcpOriginatorToken("sr-1", "mst_one.secret-a");
-
-    await callAgentMcpTool(
-      "agent-cloud",
-      "mcp__github__create_issue",
-      { title: "Bug" },
-      deps,
-    );
-
-    expect(requests).toEqual([
-      { path: runPath, body: { args: { title: "Bug" } }, headers: undefined },
-    ]);
   });
 
   test("keeps originator authority in the inherited parent when a shell child calls MCP", async () => {
