@@ -5,7 +5,6 @@ import { APIError } from "@letta-ai/letta-client/core/error";
 import type { AgentState } from "@letta-ai/letta-client/resources/agents/agents";
 import type { Message } from "@letta-ai/letta-client/resources/agents/messages";
 import { isStatelessSubagentTags } from "@/agent/agent-tags";
-import { getTerminalTelemetrySurface, telemetry } from "@/telemetry";
 import { trackBoundaryError } from "@/telemetry/error-reporting";
 import {
   getResumeDataFromBackend,
@@ -29,6 +28,7 @@ import { resolvePersonalityId } from "./agent/personality-presets";
 import type { MemoryPromptMode } from "./agent/prompt-assets";
 import { prepareResumedAgentModel } from "./agent/resumed-agent-model";
 import { resolveSkillSourcesSelection } from "./agent/skill-sources";
+import { setStartupToolset } from "./agent-settings";
 import { initializeDesktopCredentials } from "./auth/desktop-credentials";
 import { LETTA_CLOUD_API_URL, refreshAccessToken } from "./auth/oauth";
 import {
@@ -73,6 +73,7 @@ import {
 } from "./cli/startup-flag-validation";
 import { hideHeadlessPrompt, isHeadlessStartup } from "./cli/startup-mode";
 import * as startupReflection from "./cli/startup-reflection-settings";
+import { initTerminalTelemetry } from "./cli/startup-telemetry";
 import {
   runSubcommand,
   subcommandNeedsEarlyBackendMode,
@@ -846,8 +847,7 @@ async function main(): Promise<void> {
   process.env.LETTA_RUNTIME_SESSION_SOURCE = isHeadless
     ? "headless"
     : "interactive-cli";
-  telemetry.setSurface(getTerminalTelemetrySurface(isHeadless));
-  telemetry.init({ handleSigint: !isHeadless });
+  initTerminalTelemetry(isHeadless);
 
   if (!isHeadless) {
     const { startDockerVersionCheck } = await import("@/startup-docker-check");
@@ -2093,15 +2093,14 @@ async function main(): Promise<void> {
           }
         }
 
-        const fdPath = await ensureFdPath();
-        setFileAutocompleteFdPath(fdPath);
-
+        setFileAutocompleteFdPath(await ensureFdPath());
         await secretsInitPromise;
 
         if (shouldPersistSessionState()) {
           settingsManager.persistSession(agent.id, conversationIdToUse);
         }
 
+        setStartupToolset(agent.id, conversationIdToUse, toolset);
         setAgentId(agent.id);
         setAgentState(agent);
         setConversationId(conversationIdToUse);
