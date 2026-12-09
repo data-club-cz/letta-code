@@ -24,6 +24,7 @@ export interface EnvironmentConnection {
   deviceId: string;
   listenerInstanceId?: string;
   connectionName: string;
+  status?: "online" | "paused" | "offline";
   organizationId: string;
   userId?: string;
   apiKeyOwner?: string;
@@ -374,6 +375,10 @@ export async function resolveEnvironmentConnectionId(
   return { connectionId: environment.connectionId, environment };
 }
 
+export interface ResolvedSandboxEnvironment extends EnvironmentConnection {
+  sandboxId?: string;
+}
+
 export async function resolveAgentSandboxConnectionId(
   agentId: string,
   options: AgentSandboxOptions & {
@@ -383,15 +388,17 @@ export async function resolveAgentSandboxConnectionId(
     pollIntervalMs?: number;
     retryDelay?: (ms: number) => Promise<void>;
   } = {},
-): Promise<{ connectionId: string; environment: EnvironmentConnection }> {
+): Promise<{ connectionId: string; environment: ResolvedSandboxEnvironment }> {
   const timeoutMs = options.timeoutMs ?? 3 * 60_000;
   const pollIntervalMs = options.pollIntervalMs ?? 2_000;
   let deviceId: string;
   let connectionName: string;
+  let sandboxId: string;
   try {
     const sandbox = await createAgentSandbox(agentId, options);
     deviceId = sandbox.deviceId || `sandbox-${agentId}`;
     connectionName = sandbox.connectionName;
+    sandboxId = sandbox.sandboxId;
   } catch (error) {
     if (
       error instanceof WorkerSandboxExpiredError ||
@@ -413,7 +420,10 @@ export async function resolveAgentSandboxConnectionId(
       const environment = await getEnvironmentConnection(deviceId);
       lastEnvironment = environment;
       if (isEnvironmentOnline(environment) && environment.connectionId) {
-        return { connectionId: environment.connectionId, environment };
+        return {
+          connectionId: environment.connectionId,
+          environment: { ...environment, sandboxId },
+        };
       }
     } catch (error) {
       lastError = error;
