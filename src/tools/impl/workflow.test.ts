@@ -1,8 +1,19 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { LettaAgentClient } from "@letta-ai/letta-agent-sdk";
+import { __testSetBackend, getBackend } from "@/backend";
+import {
+  resolveBackendMode,
+  setConfiguredBackendMode,
+} from "@/backend/backend-mode";
+import { LocalBackend } from "@/backend/local/local-backend";
 import { runWithRuntimeContext } from "@/runtime-context";
+import {
+  clearRuntimeModelCatalogFixture,
+  installRuntimeModelCatalogFixture,
+} from "@/test-utils/runtime-model-catalog";
 import {
   clearCapturedToolExecutionContexts,
   getExecutionContextById,
@@ -12,6 +23,7 @@ import {
   __resetWorkflowExecutionsForTests,
   listWorkflowExecutions,
 } from "@/tools/workflow/execution-registry";
+import { WORKFLOW_ALLOWED_MODELS_ENV } from "@/tools/workflow/model-allowlist";
 import type { SubagentSpawner } from "@/tools/workflow/types";
 import {
   clearPendingMessages,
@@ -176,6 +188,158 @@ describe("Workflow tool (background launch)", () => {
       );
     } finally {
       await handle.cleanup();
+    }
+  });
+
+  function setupLocalWorker() {
+    const originalBackend = getBackend();
+    const originalMode = resolveBackendMode();
+    const backend = new LocalBackend({
+      storageDir: join(scratchpad, "backend"),
+      memfsEnabled: false,
+    });
+    setConfiguredBackendMode("local");
+    __testSetBackend(backend);
+    const query = spyOn(LettaAgentClient.prototype, "query").mockImplementation(
+      () =>
+        Object.assign(
+          (async function* () {
+            yield {
+              type: "result",
+              success: true,
+              result: "done",
+              durationMs: 0,
+              conversationId: "local-conv-worker",
+            } as const;
+          })(),
+          {
+            conversationId: "local-conv-worker",
+            agentId: null,
+            close() {},
+            async interrupt() {},
+          },
+        ),
+    );
+    return {
+      backend,
+      query,
+      restore() {
+        query.mockRestore();
+        setConfiguredBackendMode(originalMode);
+        __testSetBackend(originalBackend);
+      },
+    };
+  }
+
+  test("a worker-only allowlist checks explicit workflow defaults and every effective agent model", async () => {
+    const { backend, query, restore } = setupLocalWorker();
+    const previous = process.env[WORKFLOW_ALLOWED_MODELS_ENV];
+    const orchestrator = "openai/gpt-4.1-mini";
+    const worker = "llama-cpp/worker";
+    process.env[WORKFLOW_ALLOWED_MODELS_ENV] = worker;
+    try {
+      const parent = await backend.createAgent({ model: orchestrator });
+      const conversation = await backend.createConversation({
+        agent_id: parent.id,
+      });
+      const args = {
+        wait: true,
+        parentScope: { agentId: parent.id, conversationId: conversation.id },
+      };
+      const denied = `Worker model "${orchestrator}" is not allowed`;
+      await expect(
+        createSdkSpawnerHandle({ ...args, model: orchestrator }),
+      ).rejects.toThrow(denied);
+      const handle = await createSdkSpawnerHandle(args);
+      try {
+        const spawn = (model?: string) =>
+          handle.spawner(
+            { prompt: "work", callIndex: 0, options: { model } },
+            new AbortController().signal,
+          );
+        expect((await spawn(worker)).value).toBe("done");
+        await expect(spawn()).rejects.toThrow(denied);
+        await expect(spawn(orchestrator)).rejects.toThrow(denied);
+        expect(query.mock.calls.map(([call]) => call.options.model)).toEqual([
+          worker,
+        ]);
+      } finally {
+        await handle.cleanup();
+      }
+    } finally {
+      if (previous === undefined)
+        delete process.env[WORKFLOW_ALLOWED_MODELS_ENV];
+      else process.env[WORKFLOW_ALLOWED_MODELS_ENV] = previous;
+      restore();
+    }
+  });
+
+  test("passes limits from an unpinned parent conversation and falls back only to the same model", async () => {
+    const { backend, query, restore } = setupLocalWorker();
+    try {
+      installRuntimeModelCatalogFixture();
+      const parent = await backend.createAgent({
+        model: "openai/gpt-5.6-luna",
+        max_tokens: 6_001,
+      });
+      const conversation = await backend.createConversation({
+        agent_id: parent.id,
+        context_window_limit: 61_000,
+      });
+      const differentModel = await backend.createConversation({
+        agent_id: parent.id,
+        model: "example/custom-worker",
+        context_window_limit: 62_000,
+      });
+      for (const [source, preset] of [
+        [conversation],
+        [differentModel],
+        [conversation, "opus-4.8-1m"],
+      ] as const) {
+        const handle = await createSdkSpawnerHandle({
+          wait: true,
+          model: preset,
+          parentScope: { agentId: parent.id, conversationId: source.id },
+        });
+        try {
+          await handle.spawner(
+            {
+              prompt: "work",
+              callIndex: 0,
+              options: preset
+                ? {}
+                : { model: source.model ?? parent.model ?? undefined },
+            },
+            new AbortController().signal,
+          );
+        } finally {
+          await handle.cleanup();
+        }
+      }
+      expect(query.mock.calls[0]?.[0].options).toMatchObject({
+        model: parent.model,
+        contextWindowLimit: 61_000,
+        modelSettings: { max_tokens: 6_001 },
+      });
+      expect(query.mock.calls[1]?.[0].options).toMatchObject({
+        model: differentModel.model,
+        contextWindowLimit: 62_000,
+      });
+      expect(
+        query.mock.calls[1]?.[0].options.modelSettings?.max_tokens,
+      ).toBeUndefined();
+      expect(query.mock.calls[2]?.[0].options).toMatchObject({
+        model: "anthropic/claude-opus-4-8",
+        contextWindowLimit: 950_000,
+        modelSettings: {
+          max_output_tokens: 128_000,
+          max_tokens: 128_000,
+          reasoning_effort: "high",
+        },
+      });
+    } finally {
+      clearRuntimeModelCatalogFixture();
+      restore();
     }
   });
 
@@ -346,5 +510,47 @@ return self`,
     await waitFor(() => queuedMessages.length === 1);
     expect(queuedMessages[0]?.text).toContain("<status>completed</status>");
     expect(queuedMessages[0]?.text).toContain("[object Object]");
+  });
+
+  test("rejects wait: false when no notification queue is connected while allowing inline wait", async () => {
+    let factoryCalls = 0;
+    __setWorkflowSpawnerFactoryForTests(async () => {
+      factoryCalls += 1;
+      return {
+        spawner: async (request) => ({
+          value: `done:${request.prompt}`,
+          failed: false,
+          durationMs: 1,
+        }),
+        cleanup: async () => {
+          cleanupCalls += 1;
+        },
+      };
+    });
+
+    setMessageQueueAdder(null);
+    const rejected = await workflow({ script: SCRIPT, wait: false });
+    expect(rejected.status).toBe("error");
+    expect(rejected.toolReturn).toContain("wait: true");
+    expect(factoryCalls).toBe(0);
+    expect(backgroundProcesses.size).toBe(0);
+
+    const omittedWait = await workflow({ script: SCRIPT });
+    expect(omittedWait.status).toBe("success");
+    expect(omittedWait.toolReturn).toContain('"count": 2');
+    expect(omittedWait.toolReturn).not.toContain("Task ID");
+    expect(backgroundProcesses.size).toBe(0);
+
+    const explicitWait = await workflow({ script: SCRIPT, wait: true });
+    expect(explicitWait.status).toBe("success");
+    expect(explicitWait.toolReturn).toContain('"count": 2');
+    expect(explicitWait.toolReturn).not.toContain("Task ID");
+    expect(backgroundProcesses.size).toBe(0);
+
+    setMessageQueueAdder((message) => queuedMessages.push(message));
+    const background = await workflow({ script: SCRIPT, wait: false });
+    expect(background.status).toBe("success");
+    expect(background.toolReturn).toContain("Task ID");
+    await waitFor(() => queuedMessages.length === 1);
   });
 });

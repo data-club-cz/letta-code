@@ -58,7 +58,23 @@ const update = (text) => send({method: "session/update", params: {sessionId, upd
 }}});
 let active;
 const modelConfig = JSON.parse(process.env.TEST_AGY_MODEL_CONFIG ?? "null");
+const legacyModels = JSON.parse(process.env.TEST_AGY_LEGACY_MODELS ?? "null");
+const configModelIds = modelConfig?.options
+  .flatMap((option) => option.options ?? [option])
+  .map((option) => option.value);
+const legacyModelIds = legacyModels?.map((option) => option.modelId);
 let model = modelConfig?.currentValue;
+const setModel = (id, method, value, offeredModels) => {
+  if (value === model) {
+    send({id, error: {code: -32602, message: "Model is already selected"}});
+  } else if (offeredModels && !offeredModels.includes(value)) {
+    send({id, error: {code: -32602, message: "Unknown model ID: " + value}});
+  } else {
+    model = value;
+    fs.writeFileSync("model-method", method);
+    result(id);
+  }
+};
 lines.on("line", (line) => {
   const {id, method, params, result: response} = JSON.parse(line);
   switch (method) {
@@ -83,24 +99,39 @@ lines.on("line", (line) => {
     case "session/new": {
       const configOptions = [{id: "thought_level", category: "thought_level", type: "select"}];
       if (modelConfig) configOptions.push(modelConfig);
-      result(id, {sessionId, configOptions});
+      result(id, {sessionId, configOptions, models: legacyModels && {availableModels: legacyModels}});
       break;
     }
     case "session/set_config_option":
       if (modelConfig && params.configId === modelConfig.id && params.sessionId === sessionId) {
-        if (params.value === model) {
-          send({id, error: {code: -32602, message: "Model is already selected"}});
-        } else {
-          model = params.value;
-          result(id);
-        }
+        setModel(id, method, params.value, configModelIds);
         break;
       }
       send({id, error: {code: -32602, message: "Thinking level " + params.value + " is not offered"}});
       break;
+    case "session/set_model":
+      setModel(id, method, params.modelId, legacyModelIds);
+      break;
     case "session/prompt": {
-      const prompt = params.prompt[0].text;
-      if (prompt === "report model") {
+      const text = params.prompt[0].text;
+      fs.appendFileSync("prompts", JSON.stringify(text) + "\\n");
+      const reminder = "\\n\\n<system-reminder>Session ID: " + sessionId + "</system-reminder>";
+      const prompt = text.endsWith(reminder) ? text.slice(0, -reminder.length) : text;
+      if (process.env.TEST_AGY_TURN) {
+        const { step, payload, report, stopReason } = JSON.parse(process.env.TEST_AGY_TURN);
+        if (step) {
+          const { DatabaseSync } = require("node:sqlite");
+          const { join } = require("node:path");
+          const directory = join(process.env.HOME, ".gemini", "antigravity-cli", "conversations");
+          fs.mkdirSync(directory, { recursive: true });
+          const db = new DatabaseSync(join(directory, sessionId + ".db"));
+          db.exec("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)");
+          db.prepare("INSERT INTO steps (step_type, step_payload) VALUES (?, ?)").run(step, Buffer.from(payload));
+          db.close();
+        }
+        update(report);
+        result(id, {stopReason: stopReason ?? "end_turn"});
+      } else if (prompt === "report model") {
         update(model);
         result(id, {stopReason: "end_turn"});
       } else if (prompt === "steer") {
@@ -153,6 +184,7 @@ async function withFakeAgy(
     process.env.LETTA_CONFIG_DIR = cwd;
     await writeFile(join(cwd, "agy"), fixture, { mode: 0o755 });
     await run(cwd, {
+      HOME: cwd,
       PATH: `${cwd}:${process.env.PATH}`,
       TEST_AGY_VERSION: version,
     });
@@ -162,6 +194,94 @@ async function withFakeAgy(
     await rm(cwd, { recursive: true, force: true });
   }
 }
+
+test.skipIf(process.platform === "win32")(
+  "fails an ACP refusal without a native session log",
+  async () =>
+    withFakeAgy(async (cwd, env) => {
+      env.TEST_AGY_TURN = JSON.stringify({
+        stopReason: "refusal",
+        report: "Quota exceeded",
+      });
+      const result = await runAntigravityTurn(
+        { cwd, parentAgentId: "owner", prompt: "continue" },
+        env,
+        {},
+      );
+      expect(result.success).toBe(false);
+      expect(result.error).toContain("Quota exceeded");
+    }),
+);
+
+const errorBanner = "⚠ Agent execution terminated due to error.";
+for (const [payload, expected] of [
+  [
+    "Error 400, Message: API key not valid., Status: INVALID_ARGUMENT, Details: []",
+    "API key not valid",
+  ],
+  ["NOT_FOUND (code 404): Model unavailable", "Model unavailable"],
+  ["reason:QUOTA_EXHAUSTED", "Antigravity quota"],
+  ['{"reason":"VALIDATION_REQUIRED"}', "Verify your Google account"],
+  ["stream reading error: unexpected EOF", "network issue"],
+  ["request failed: stream idle timeout", "timed out"],
+] as const) {
+  test.skipIf(process.platform === "win32")(
+    `reports the terminal Antigravity error behind end_turn: ${expected}`,
+    async () =>
+      withFakeAgy(async (cwd, env) => {
+        env.TEST_AGY_TURN = JSON.stringify({
+          step: 17,
+          payload: `\u0001${payload}\n`,
+          report: errorBanner,
+        });
+        const result = await runAntigravityTurn(
+          { cwd, parentAgentId: "owner", prompt: "continue" },
+          env,
+          {},
+        );
+        expect(result.success).toBe(false);
+        expect(result.error).toContain(expected);
+      }),
+  );
+}
+
+test.skipIf(process.platform === "win32")(
+  "ignores earlier error steps and a planner response quoting an error",
+  async () =>
+    withFakeAgy(async (cwd, env) => {
+      const resumeSessionId = randomUUID();
+      const directory = join(
+        cwd,
+        ".gemini",
+        "antigravity-cli",
+        "conversations",
+      );
+      await mkdir(directory, { recursive: true });
+      await writeFile(join(directory, `${resumeSessionId}.db`), "");
+      persistNativeSessionOwner("antigravity", resumeSessionId, {
+        agentId: "owner",
+        conversationId: "conversation",
+      });
+      const run = (step?: number) =>
+        runAntigravityTurn(
+          { cwd, parentAgentId: "owner", prompt: "continue", resumeSessionId },
+          {
+            ...env,
+            TEST_AGY_TURN: JSON.stringify({
+              step,
+              payload: errorBanner,
+              report: errorBanner,
+            }),
+          },
+          {},
+        );
+      expect((await run(17)).error).toBe(errorBanner);
+      expect((await run()).success).toBe(true);
+      const quoted = await run(15);
+      expect(quoted.success).toBe(true);
+      expect(quoted.report).toBe(errorBanner);
+    }),
+);
 
 test.skipIf(process.platform === "win32")(
   "answers server permission requests according to parent policy",
@@ -219,6 +339,16 @@ for (const version of ["1.5.15", "1.5.14", "1.4.9"]) {
         expect(result.success, result.error).toBe(true);
         const queued = version === "1.4.9";
         expect(receipts).toEqual([{ mode: "steered", queued }]);
+        const prompts = (await readFile(join(cwd, "prompts"), "utf8"))
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line));
+        expect(prompts[0]).toBe(
+          `hold\n\n<system-reminder>Session ID: ${result.runtimeSessionId}</system-reminder>`,
+        );
+        expect(prompts.slice(1)).toEqual(
+          version === "1.5.14" ? ["steer", "steer"] : ["steer"],
+        );
         expect(result.report).toBe(
           version === "1.5.15"
             ? "steered before completion"
@@ -350,5 +480,78 @@ for (const {
         expect(resumed.report).toBe(expectedModel);
       }
     }),
+  );
+}
+
+test.skipIf(process.platform === "win32")(
+  "selects an explicit grouped model through config options when legacy models also list it",
+  async () =>
+    withFakeAgy(async (cwd, env) => {
+      const model = "gemini-2.5-pro";
+      env.TEST_AGY_MODEL_CONFIG = JSON.stringify({
+        id: "model",
+        category: "model",
+        type: "select",
+        currentValue: "gemini-2.5-flash",
+        options: [{ options: [{ value: model }] }],
+      });
+      env.TEST_AGY_LEGACY_MODELS = JSON.stringify([{ modelId: model }]);
+      const result = await runAntigravityTurn(
+        { cwd, parentAgentId: "owner", prompt: "report model", model },
+        env,
+        {},
+      );
+      expect(result.success, result.error).toBe(true);
+      expect(result.report).toBe(model);
+      expect(await readFile(join(cwd, "model-method"), "utf8")).toBe(
+        "session/set_config_option",
+      );
+    }),
+);
+
+for (const { authMethod, apiKey, modelOptions } of [
+  {
+    authMethod: "gemini-api-key",
+    apiKey: "test-api-key",
+    modelOptions: [
+      { options: [{ value: "" }, { value: "gemini-2.5-flash" }] },
+      { options: [{ value: "gemini-2.5-pro" }] },
+    ],
+  },
+  {
+    authMethod: "oauth-personal",
+    apiKey: undefined,
+    modelOptions: [{ value: "gemini-2.5-flash" }, { value: "gemini-2.5-pro" }],
+  },
+]) {
+  test.skipIf(process.platform === "win32")(
+    `reports the models ACP offers when it rejects an explicit model under ${authMethod}`,
+    async () =>
+      withFakeAgy(async (cwd, env) => {
+        env.TEST_AGY_MODEL_CONFIG = JSON.stringify({
+          id: "model",
+          category: "model",
+          type: "select",
+          currentValue: "gemini-2.5-flash",
+          options: modelOptions,
+        });
+        env.TEST_AGY_LEGACY_MODELS = JSON.stringify([
+          { modelId: "gemini-2.5-flash-lite" },
+        ]);
+        const result = await runAntigravityTurn(
+          {
+            cwd,
+            parentAgentId: "owner",
+            prompt: "report model",
+            model: "unavailable-model",
+          },
+          apiKey ? { ...env, GEMINI_API_KEY: apiKey } : env,
+          {},
+        );
+        expect(result.success).toBe(false);
+        expect(result.error).toBe(
+          `Antigravity rejected model "unavailable-model" (auth: ${authMethod}; available models: gemini-2.5-flash, gemini-2.5-pro): Unknown model ID: unavailable-model`,
+        );
+      }),
   );
 }

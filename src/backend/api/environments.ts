@@ -61,7 +61,12 @@ export interface CreateAgentSandboxResponse {
 }
 
 export async function listEnvironments(
-  options: { limit?: number; after?: string; onlineOnly?: boolean } = {},
+  options: {
+    limit?: number;
+    after?: string;
+    onlineOnly?: boolean;
+    includeOffline?: boolean;
+  } = {},
 ): Promise<ListEnvironmentsResponse> {
   return apiRequest<ListEnvironmentsResponse>(
     "GET",
@@ -72,6 +77,7 @@ export async function listEnvironments(
         limit: options.limit,
         after: options.after,
         onlineOnly: options.onlineOnly,
+        includeOffline: options.includeOffline,
       },
     },
   );
@@ -224,6 +230,7 @@ export function isEnvironmentOnline(
   environment: EnvironmentConnection,
 ): boolean {
   return (
+    environment.status !== "paused" &&
     typeof environment.connectionId === "string" &&
     environment.connectionId.length > 0 &&
     typeof environment.lastHeartbeat === "number" &&
@@ -234,7 +241,12 @@ export function isEnvironmentOnline(
 export function describeEnvironment(
   environment: EnvironmentConnection,
 ): string {
-  const status = isEnvironmentOnline(environment) ? "online" : "offline";
+  const status =
+    environment.status === "paused"
+      ? "paused"
+      : isEnvironmentOnline(environment)
+        ? "online"
+        : "offline";
   return `${environment.connectionName} (${environment.deviceId}, ${status})`;
 }
 
@@ -291,6 +303,7 @@ export class ComputerResolutionError extends Error {
       | "computer_selector_empty"
       | "computer_not_found"
       | "computer_offline"
+      | "computer_paused"
       | "computer_ambiguous"
       | "cloud_conversation_create_failed"
       | "cloud_sandbox_create_failed"
@@ -327,7 +340,7 @@ export async function resolveEnvironmentConnectionId(
     );
   }
 
-  const response = await list({ limit: 100 });
+  const response = await list({ limit: 100, includeOffline: true });
   const matches = response.connections.filter((environment) =>
     environmentMatchesSelector(environment, trimmed),
   );
@@ -341,6 +354,12 @@ export async function resolveEnvironmentConnectionId(
 
   const onlineMatches = matches.filter(isEnvironmentOnline);
   if (onlineMatches.length === 0) {
+    if (matches.some((environment) => environment.status === "paused")) {
+      throw new ComputerResolutionError(
+        "computer_paused",
+        `Computer "${trimmed}" is paused. Choose Connect from its menu bar menu to reconnect. Matched: ${matches.map(describeEnvironment).join(", ")}`,
+      );
+    }
     throw new ComputerResolutionError(
       "computer_offline",
       `Computer "${trimmed}" is offline. Matched: ${matches.map(describeEnvironment).join(", ")}`,
@@ -379,6 +398,17 @@ export interface ResolvedSandboxEnvironment extends EnvironmentConnection {
   sandboxId?: string;
 }
 
+const MAX_RATE_LIMIT_BACKOFF_MS = 30_000;
+
+function parseRetryAfterMs(value: string | null | undefined): number {
+  if (!value) return 0;
+  if (/^\d+$/.test(value)) return Number(value) * 1_000;
+  if (!/^[a-z]/i.test(value)) return 0;
+
+  const retryAt = Date.parse(value);
+  return Number.isNaN(retryAt) ? 0 : Math.max(0, retryAt - Date.now());
+}
+
 export async function resolveAgentSandboxConnectionId(
   agentId: string,
   options: AgentSandboxOptions & {
@@ -391,6 +421,7 @@ export async function resolveAgentSandboxConnectionId(
 ): Promise<{ connectionId: string; environment: ResolvedSandboxEnvironment }> {
   const timeoutMs = options.timeoutMs ?? 3 * 60_000;
   const pollIntervalMs = options.pollIntervalMs ?? 2_000;
+  const retryDelay = options.retryDelay ?? delay;
   let deviceId: string;
   let connectionName: string;
   let sandboxId: string;
@@ -414,10 +445,13 @@ export async function resolveAgentSandboxConnectionId(
   const deadline = Date.now() + timeoutMs;
   let lastEnvironment: EnvironmentConnection | null = null;
   let lastError: unknown = null;
+  let rateLimitBackoffMs = pollIntervalMs;
 
   while (Date.now() < deadline) {
+    let waitMs = pollIntervalMs;
     try {
       const environment = await getEnvironmentConnection(deviceId);
+      rateLimitBackoffMs = pollIntervalMs;
       lastEnvironment = environment;
       if (isEnvironmentOnline(environment) && environment.connectionId) {
         return {
@@ -427,8 +461,22 @@ export async function resolveAgentSandboxConnectionId(
       }
     } catch (error) {
       lastError = error;
+      if (error instanceof ApiRequestError && error.status === 429) {
+        rateLimitBackoffMs = Math.min(
+          rateLimitBackoffMs * 2,
+          MAX_RATE_LIMIT_BACKOFF_MS,
+        );
+        waitMs = Math.max(
+          rateLimitBackoffMs,
+          parseRetryAfterMs(error.headers?.get("Retry-After")),
+        );
+      } else {
+        rateLimitBackoffMs = pollIntervalMs;
+      }
     }
-    await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) break;
+    await retryDelay(Math.min(waitMs, remainingMs));
   }
 
   if (lastEnvironment) {

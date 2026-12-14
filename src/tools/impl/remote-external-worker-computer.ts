@@ -59,7 +59,6 @@ export async function resolveExternalWorkerComputer(
   return resolveAgentSandboxConnectionId(scope.agentId, {
     ...cloudOptions,
     conversationId,
-    waitForClones: true,
   });
 }
 
@@ -89,6 +88,13 @@ export async function resolveQualifiedComputer(
       )
     )
       return resolveEnvironmentConnectionId(deviceId);
+  }
+
+  if (environment?.status === "paused") {
+    throw new ComputerResolutionError(
+      "computer_paused",
+      `Computer "${deviceId}" is paused. Choose Connect from its menu bar menu to reconnect.`,
+    );
   }
 
   if (

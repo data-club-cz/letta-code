@@ -3,6 +3,10 @@ import type { AppServerClient } from "@/app-server-client";
 import { settingsManager } from "@/settings-manager";
 import { telemetry } from "@/telemetry";
 import { launchRemoteExternalCodingAgent } from "./remote-external-coding-agent";
+import {
+  formatOutdatedComputerError,
+  formatRemoteStartupError,
+} from "./remote-external-startup-errors";
 
 const originalApiKey = process.env.LETTA_API_KEY;
 const originalBaseUrl = process.env.LETTA_BASE_URL;
@@ -157,7 +161,6 @@ test.each(cloudResolutionCases)(
       if (path === "/v1/agents/agent-parent/sandboxes") {
         expect(await request.json()).toEqual({
           conversationId: "conv-worker",
-          wait_for_clones: true,
         });
         if (options.sandboxStatus)
           return Response.json(
@@ -289,7 +292,10 @@ test.each([200, 404])(
       return Response.json({ connections: [], hasNextPage: false });
     }) as typeof globalThis.fetch);
     const launchSubagent = mock(
-      async (_command: Parameters<AppServerClient["launchSubagent"]>[0]) => ({
+      async (
+        _command: Parameters<AppServerClient["launchSubagent"]>[0],
+        _options?: Parameters<AppServerClient["launchSubagent"]>[1],
+      ) => ({
         success: true,
         task_id: "remote-task",
         output_file: "/remote/output",
@@ -330,6 +336,7 @@ test.each([200, 404])(
       expect(launchSubagent).toHaveBeenCalledTimes(2);
       const [first, retry] = launchSubagent.mock.calls;
       expect(first?.[0].args.reasoning_effort).toBe("xhigh");
+      expect(first?.[1]).toBeUndefined();
       expect(retry?.[0].args.reasoning_effort).toBe("xhigh");
       expect(retry?.[0].request_id).not.toBe(first?.[0].request_id);
       expect(retry?.[0].tool_call_id).toBe(first?.[0].tool_call_id);
@@ -351,3 +358,171 @@ test.each([200, 404])(
     );
   },
 );
+
+test.each([
+  { version: "0.34.59", supported: false },
+  { version: "0.34.70", supported: false },
+  { version: undefined, supported: false },
+  { version: "0.34.71", supported: true },
+])(
+  "remote Antigravity listener compatibility (%j)",
+  async ({ version, supported }) => {
+    const trackError = spyOn(telemetry, "trackError").mockImplementation(
+      () => {},
+    );
+    spyOn(telemetry, "flush").mockResolvedValue(undefined);
+    const launchSubagent = mock(
+      async (_command: Parameters<AppServerClient["launchSubagent"]>[0]) => ({
+        success: true,
+        task_id: "remote-task",
+        output_file: "/remote/output",
+      }),
+    );
+    const client = {
+      onMessage: () => () => {},
+      onDisconnect: () => () => {},
+      close: () => {},
+      launchSubagent,
+    } as unknown as AppServerClient;
+    const connect = mock(async () => client);
+    const result = await launchRemoteExternalCodingAgent(
+      {
+        type: "antigravity",
+        computer: "worker",
+        prompt: "Fix the bug",
+        description: "Fix the bug",
+        parentScope: { agentId: "agent-parent", conversationId: "conv-parent" },
+      },
+      {
+        resolveComputer: async () => ({
+          connectionId: "conn-worker",
+          environment: {
+            id: "env-worker",
+            deviceId: "device-worker",
+            connectionId: "conn-worker",
+            connectionName: "worker",
+            organizationId: "org-example",
+            podId: "pod-example",
+            connectedAt: 1,
+            lastHeartbeat: Date.now(),
+            lastSeenAt: 1,
+            firstSeenAt: 1,
+            metadata: {
+              launch_subagent_notify_caller: true,
+              ...(version === undefined ? {} : { lettaCodeVersion: version }),
+            },
+          },
+        }),
+        connect,
+        spawn: () => ({
+          taskId: "local-task",
+          outputFile: "/local/output",
+          subagentId: "local-subagent",
+        }),
+      },
+    );
+
+    if (supported) {
+      expect(result.success).toBe(true);
+      expect(connect).toHaveBeenCalledTimes(1);
+      expect(launchSubagent).toHaveBeenCalledTimes(1);
+      expect(launchSubagent.mock.calls[0]?.[0].args.harness).toBe(
+        "antigravity",
+      );
+      expect(trackError).not.toHaveBeenCalled();
+    } else {
+      expect(result).toEqual({
+        success: false,
+        error: formatOutdatedComputerError("antigravity", "worker"),
+      });
+      expect(connect).not.toHaveBeenCalled();
+      expect(trackError.mock.calls[0]?.[2]).toEqual(
+        expect.stringContaining('"stage":"outdated_computer"'),
+      );
+    }
+  },
+);
+
+test.each([
+  "claude-code",
+  "codex",
+  "opencode",
+  "cursor",
+  "antigravity",
+] as const)(
+  "forwards repository readiness to %s on a connected worker",
+  async (type) => {
+    const launchSubagent = mock(
+      async (
+        _command: Parameters<AppServerClient["launchSubagent"]>[0],
+        _options?: Parameters<AppServerClient["launchSubagent"]>[1],
+      ) => ({
+        success: true,
+        task_id: "remote-task",
+        output_file: "/remote/output",
+      }),
+    );
+    const client = {
+      onMessage: () => () => {},
+      onDisconnect: () => () => {},
+      close: () => {},
+      launchSubagent,
+    } as unknown as AppServerClient;
+    const result = await launchRemoteExternalCodingAgent(
+      {
+        type,
+        computer: "worker",
+        prompt: "Review the project",
+        description: "Review the project",
+        parentScope: { agentId: "agent-parent", conversationId: "conv-parent" },
+        cloudOptions: {
+          githubRepositories: [{ owner: "example", repo: "project" }],
+        },
+      },
+      {
+        resolveComputer: async () => ({
+          connectionId: "conn-worker",
+          environment: {
+            id: "env-worker",
+            deviceId: "device-worker",
+            connectionId: "conn-worker",
+            connectionName: "worker",
+            organizationId: "org-example",
+            podId: "pod-example",
+            connectedAt: 1,
+            lastHeartbeat: Date.now(),
+            lastSeenAt: 1,
+            firstSeenAt: 1,
+            metadata: {
+              launch_subagent_notify_caller: true,
+              lettaCodeVersion: "0.34.84",
+            },
+          },
+        }),
+        connect: async () => client,
+        spawn: () => ({
+          taskId: "local-task",
+          outputFile: "/local/output",
+          subagentId: "local-subagent",
+        }),
+      },
+    );
+    expect(result.success).toBe(true);
+    expect(launchSubagent.mock.calls[0]).toMatchObject([
+      { args: { cloud_skill_repositories: ["project"] } },
+      { timeoutMs: 330_000 },
+    ]);
+  },
+);
+
+test("Codex cloud selectors share the cloud sign-in guidance", () => {
+  const cloud = formatRemoteStartupError("codex", "cloud", "not_signed_in");
+  for (const selector of ["cloud-sandbox", "Cloud"]) {
+    expect(formatRemoteStartupError("codex", selector, "not_signed_in")).toBe(
+      cloud,
+    );
+  }
+  expect(formatRemoteStartupError("codex", "laptop", "not_signed_in")).not.toBe(
+    cloud,
+  );
+});

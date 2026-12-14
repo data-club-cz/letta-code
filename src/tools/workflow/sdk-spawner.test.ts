@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { resolveModel } from "@/agent/model-catalog";
 import { buildModelSettings } from "@/agent/modify";
+import { setupRuntimeModelCatalogFixture } from "@/test-utils/runtime-model-catalog";
 import {
   createSdkSpawner,
   parseJsonReply,
@@ -120,6 +122,8 @@ describe("parseJsonReply", () => {
 });
 
 describe("createSdkSpawner", () => {
+  setupRuntimeModelCatalogFixture();
+
   test("inherits parent write tools and honors workflow, per-call, and empty allowlists", async () => {
     const client = fakeClient([
       { type: "result", success: true, result: "done" },
@@ -155,6 +159,70 @@ describe("createSdkSpawner", () => {
         (call) => call.options.permissionMode === "acceptEdits",
       ),
     ).toBe(true);
+  });
+
+  test("passes parent settings to same-model workers and uses the Dream tool default", async () => {
+    const client = fakeClient([
+      { type: "result", success: true, result: "done" },
+    ]);
+    const spawner = createSdkSpawner(client, {
+      ...CONFIG,
+      parentModel: CONFIG.model,
+      parentModelSettings: { max_output_tokens: 8192 },
+      parentContextWindowLimit: 240_000,
+      parentToolNames: ["Read", "Workflow"],
+      defaultWorkerTools: ["Bash", "Read", "Write", "Edit"],
+      resolveModel,
+    });
+    const signal = new AbortController().signal;
+    await spawner(request(), signal);
+    await spawner(request({ model: CONFIG.model }), signal);
+    await spawner(
+      request({ model: "anthropic/other", allowedTools: ["Read"] }),
+      signal,
+    );
+    for (const call of client.calls.slice(0, 2)) {
+      expect(call.options).toMatchObject({
+        contextWindowLimit: 240_000,
+        modelSettings: { max_output_tokens: 8192 },
+        toolset: { base: "none", include: ["Bash", "Read", "Write", "Edit"] },
+      });
+    }
+    expect(client.calls[2]?.options.contextWindowLimit).toBeUndefined();
+    expect(client.calls[2]?.options.modelSettings).toBeUndefined();
+    expect(client.calls[2]?.options.allowedTools).toEqual(["Read"]);
+
+    const model = "anthropic/claude-opus-4-8";
+    const spawn = async (identifier: string, effort?: string) => {
+      await spawner(request({ model: identifier, effort }), signal);
+      const options = client.calls.at(-1)?.options;
+      expect(options).toMatchObject({
+        model,
+        contextWindowLimit: 200_000,
+        modelSettings: { max_output_tokens: 128_000 },
+      });
+      return options?.modelSettings;
+    };
+    expect(await spawn(model)).toMatchObject({ effort: "high" });
+    const preset = "opus-4.8-low";
+    const thinking = { type: "enabled", budget_tokens: 4_000 };
+    expect(await spawn(preset)).toMatchObject({ effort: "low", thinking });
+    expect(await spawn(preset, "medium")).toMatchObject({
+      effort: "medium",
+      thinking,
+    });
+    expect(await spawn(model, "none")).toHaveProperty("thinking", {
+      type: "disabled",
+    });
+
+    await spawner(
+      request({ model: "google_ai/gemini-3.5-flash", effort: "none" }),
+      signal,
+    );
+    expect(client.calls.at(-1)?.options).toMatchObject({
+      contextWindowLimit: 1_048_576,
+      modelSettings: { thinking_config: { thinking_level: "NONE" } },
+    });
   });
 
   test("rejects an agent-scoped parent tool unavailable to workers", async () => {
